@@ -795,6 +795,10 @@ function nodeToMarkdown(n, depth, ctx){
     }
     if(Array.isArray(node.tags) && node.tags.length) marks.push("⟪labels: " + node.tags.map(t => (cx.tagNames && cx.tagNames[t]) ? t + " “" + cx.tagNames[t] + "”" : t).join(", ") + "⟫");
     if(node.note && node.note.trim()) marks.push("⟪note⟫");
+    // 🖼 1.41.0 : les images de la note se disent ici, et se VOIENT par card_prompt (lire les octets de chaque carte ferait d'un
+    // read_map un téléchargement).
+    const nPics = cpPicsOf(node).length;
+    if(nPics) marks.push("⟪🖼 " + nPics + " picture" + (nPics > 1 ? "s" : "") + " in the note — card_prompt shows " + (nPics > 1 ? "them" : "it") + "⟫");
     if(Array.isArray(node.deps) && node.deps.length){
       const names = node.deps.map(id => byId.get(id)).filter(Boolean).map(p => String(p.text || "").trim()).filter(Boolean);
       if(names.length) marks.push("⟪waits on: " + names.join(", ") + "⟫");
@@ -1196,7 +1200,7 @@ const ICOS_MCP = ["", "chip", "big"];
 // un format connu du seul connecteur serait effacé par `okFormat` à l'ouverture, et la carte
 // s'ouvrirait en carte ordinaire sans un mot. 🗂 `projet` (2026-10-26) en est un : la vision à la
 // racine, les objectifs à jauge, les epics comme des paris — voir `projRoles` plus bas.
-const FORMATS_MCP = ["okr", "pv", "org", "radial", "tree", "trellis", "outline", "oneside", "timeline", "suivi", "projet"];
+const FORMATS_MCP = ["okr", "pv", "org", "radial", "tree", "trellis", "strata", "tripwire", "outline", "oneside", "timeline", "suivi", "projet"];
 function okFormatMcp(f, where){
   if(f == null || f === "") return "";
   if(typeof f !== "string" || !FORMATS_MCP.includes(f))
@@ -2066,7 +2070,7 @@ function countForest(roots){ return roots.reduce((n,r)=>n + countNodes(r), 0); }
 // `badd`, `bset`, `bdel`, `bimg` (1.14.0) : les éléments d'un board. Claude ne les ÉCRIT pas sous ces noms : `buildBoardOps` les fabrique depuis add_image, move…
 // `star` (1.15.0, 2026-11-02) : une ⭐ sur une carte, pour l'utilisateur du compte — un signet PERSONNEL (`settings.stars` de son compte,
 // jamais le document). La proposition va dans la boîte de l'appelant, donc c'est son app qui la pose, par son unique écrivain (`starToggle`).
-const PROP_OPS = ["add","rename","note","check","delete","move","pic","img","persona","tags","assign","priority","due","attr","comment","est","start","cols","link","vote","format","season","style","badd","bset","bdel","bimg","star","place","collab","bp","biz"];
+const PROP_OPS = ["add","rename","note","check","delete","move","pic","img","persona","tags","assign","priority","due","attr","comment","est","pct","start","cols","link","vote","format","season","style","badd","bset","bdel","bimg","star","place","collab","bp","biz","att"];
 // ⚡ Les ops que l'app applique D'ELLE-MÊME (1.5.0, décidé « hybride » le 2026-10-20) — ≡
 // `PROP_AUTO_OPS` d'app/index.html (le test compare les deux). Plus `cols` quand le tableau n'a
 // pas encore de colonnes (`seed`). C'est l'APP qui décide : le connecteur ne fait que demander
@@ -2079,7 +2083,8 @@ const PROP_AUTO_OPS = ["add","move","check","tags","assign","priority","due","st
 // un attribut « Lever: <clé> » (c'est ainsi que l'app le range, `KB_LEVER_ATTR`), `columns` est le
 // nom lisible de `cols`. `bp` n'en est PAS : seul `plan_system` le dépose, avec son blueprint relu par `bpClean` — par
 // `propose_changes` il partirait sans charge, et l'app jetterait la proposition.
-const INPUT_OPS = PROP_OPS.filter(x=>!["badd","bset","bdel","bimg","bp","biz"].includes(x)).concat(["lever", "columns"]);
+// `att` (2026-11-30) : les images de la note d'une carte, des références au seau privé de l'app — des PERSONNES les collent ; Claude n'en écrit pas.
+const INPUT_OPS = PROP_OPS.filter(x=>!["badd","bset","bdel","bimg","bp","biz","att"].includes(x)).concat(["lever", "columns"]);
 // Les quatre leviers Ai4X — ≡ les clés de `KB_LEVERS` d'app/index.html (le test compare).
 const KB_LEVER_KEYS_MCP = ["human","think","accelerate","automate"];
 // Un identifiant de nœud neuf, de la forme qu'`okNodeId` accepte. Posé sur chaque `add` (`nid`) :
@@ -2587,6 +2592,17 @@ function buildProposalOps(mapDoc0, changes){
       const q = (c.est == null) ? "" : String(c.est).trim().toLowerCase().replace(/\s+/g, "");
       if(q && !DUR_RE.test(q)) throw new Error(`${where}: \`est\` must be a duration — "2h", "1h30", "45" (minutes) or "2:15" — or "" to remove the estimate.`);
       out.est = q;
+    } else if(op === "pct"){
+      // 📊 Le % NOTÉ à la main d'une carte (2026-11-25) : un entier de 0 à 100 — il prime sur le calcul des sous-tâches de la
+      // carte et compte dans celui de sa carte parente. Vide = retirer la note (les sous-tâches décident de nouveau). Même
+      // borne que `okPct` côté app : hors de [0, 100] est REFUSÉ ici, en le disant, jamais ramené dans les bornes.
+      const raw = (c.pct == null) ? "" : String(c.pct).trim().replace(/%$/, "").trim();
+      if(raw === ""){ out.pct = ""; }
+      else {
+        const v = Number(raw.replace(",", "."));
+        if(!/^[0-9]{1,3}([.,][0-9]+)?$/.test(raw) || !Number.isFinite(v) || v < 0 || v > 100) throw new Error(`${where}: \`pct\` must be a number from 0 to 100 — the card's progress in percent — or "" to go back to the sub-tasks.`);
+        out.pct = String(Math.round(v));
+      }
     }
     return out;
   }).reduce((all, o)=>all.concat(o), []);   // un `place` rend plusieurs ops : le sien, puis ceux que sa zone implique
@@ -4489,6 +4505,65 @@ async function cpMapAndCard(args, write){
   return { m, card: cpFindCard(m.doc, args.card) };
 }
 
+// 🖼 1.41.0 — LES IMAGES DE LA NOTE D'UNE CARTE (lot 3 des images de l'app). `node.att` : [{ id, w, h, p | d, n? }] — `p` un chemin du
+// seau privé `card-media` (`<propriétaire>/<carte>/<id>.<ext>`), `d` une image gardée DANS le document (sans compte, page publiée,
+// fichier). `card_prompt` les MONTRE à Claude, en images à côté du texte : une capture collée dans une carte est souvent la moitié
+// de la consigne. Quatre au plus, chacune ≤ 3,5 Mo (la borne de l'action `media`), 8 Mo en tout ; ce qui reste derrière est DIT.
+// Un chemin se lit par l'API du compte (`media`, le droit de la policy de lecture du seau) ; le dossier local ne lit que `d`.
+const CP_PICS_MAX = 4, CP_PIC_BYTES = 3500000, CP_PICS_BYTES = 8000000;
+const CP_PIC_PATH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[A-Za-z0-9_]{1,64}\/[A-Za-z0-9_-]{16,40}\.(?:jpg|png|webp|gif)$/;
+const CP_PIC_DATA = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/;
+// PURE. Les images lisibles d'une carte, dans l'ordre de la galerie — la frontière : rien d'autre qu'un chemin du seau ou une
+// image en base64 ne passe, et le nom (affiché) est nettoyé.
+export function cpPicsOf(node){
+  const a = node && Array.isArray(node.att) ? node.att : [];
+  const out = [];
+  for(const x of a){
+    if(!x || typeof x !== "object" || out.length >= 12) continue;
+    const p = typeof x.p === "string" && CP_PIC_PATH.test(x.p) ? x.p : "";
+    const d = !p && typeof x.d === "string" && CP_PIC_DATA.test(x.d) ? x.d : "";
+    if(!p && !d) continue;
+    const n = typeof x.n === "string" ? x.n.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 80) : "";
+    out.push({ p, d, n });
+  }
+  return out;
+}
+// Lire ce qui peut l'être, sous les bornes. `read(path)` rend { mime, data } | { big:true } | null (jamais d'exception).
+export async function cpPictures(node, read){
+  const list = cpPicsOf(node), images = [], left = { over: 0, big: 0, gone: 0 };
+  let total = 0;
+  for(const a of list){
+    if(images.length >= CP_PICS_MAX){ left.over++; continue; }
+    let mime = "", data = "";
+    if(a.d){ const m = CP_PIC_DATA.exec(a.d); mime = m[1]; data = m[2]; }
+    else if(read){
+      let j = null; try{ j = await read(a.p); }catch(e){ j = null; }
+      if(j && j.big){ left.big++; continue; }
+      if(j && typeof j.data === "string" && /^image\/(?:png|jpeg|webp|gif)$/.test(j.mime) && /^[A-Za-z0-9+/]+={0,2}$/.test(j.data)){ mime = j.mime; data = j.data; }
+    }
+    if(!data){ left.gone++; continue; }
+    const bytes = Math.floor(data.length * 3 / 4);
+    if(bytes > CP_PIC_BYTES || total + bytes > CP_PICS_BYTES){ left.big++; continue; }
+    total += bytes; images.push({ data, mimeType: mime, n: a.n });
+  }
+  return { count: list.length, images, left };
+}
+// PURE. La ligne que Claude lit au-dessus du prompt : combien, lesquelles sont jointes, et ce qui ne l'est pas, avec sa raison.
+export function cpPicsLine(r){
+  if(!r || !r.count) return "";
+  const pl = (k, one, many) => k + " " + (k > 1 ? many : one);
+  const shown = r.images.length, names = r.images.map(x=>x.n).filter(Boolean);
+  const why = [];
+  if(r.left.over) why.push(pl(r.left.over, "more picture", "more pictures") + " (" + CP_PICS_MAX + " at most per prompt)");
+  if(r.left.big) why.push(pl(r.left.big, "picture too big", "pictures too big") + " to attach");
+  if(r.left.gone) why.push(pl(r.left.gone, "picture", "pictures") + " this account could not read");
+  return "🖼 The card's note has " + pl(r.count, "picture", "pictures")
+    + (shown ? "; " + (shown === r.count ? (r.count > 1 ? "all " + shown + " are" : "it is") : pl(shown, "is", "are")) + " attached below as "
+        + (shown > 1 ? "images" : "an image") + (names.length ? " (" + names.join(", ") + ")" : "")
+        + (shown > 1 ? " — look at them, they are part of the brief" : " — look at it, it is part of the brief") : "")
+    + (why.length ? ". Not attached: " + why.join(", ") : "") + ".";
+}
+
 // 📊 1.22.0 — LES CHIFFRES D'UN TABLEAU (`board_numbers`). COPIES CONFORMES de l'app (burnup, Flow, ce qui bloque, prévision, agents),
 // comparées déclaration par déclaration par le test du connecteur (`BN_HEADS`) : un changement d'un côté exige l'autre dans le même commit.
 function okKanbanCols(v){
@@ -5207,7 +5282,7 @@ const TOOLS = [
       + "Writes a .tabtree file into the backup folder; the user pulls it into the app from the 🛟 menu.",
     inputSchema: { type:"object", properties:{
       name:{ type:"string", description:"Name of the map" },
-      format:{ type:"string", enum: FORMATS_MCP, description:"Optional living format — projet (a project: vision, objectives, epics as bets, cards, sprints — see the shape above), okr, pv (meeting minutes), org (org chart), radial, tree (drawn as a real tree), trellis (a ROADMAP: each main branch runs along its own wire and its cards hang at their due date — a bud is planned, a blossom is in progress, a fruit is done; undated cards hang after the last month), outline, oneside, timeline, suivi (tracking). Omit for a plain mind map. The user can change it later; Cmd+Z undoes it." },
+      format:{ type:"string", enum: FORMATS_MCP, description:"Optional living format — projet (a project: vision, objectives, epics as bets, cards, sprints — see the shape above), okr, pv (meeting minutes), org (org chart), radial, tree (drawn as a real tree), trellis (a ROADMAP: each main branch runs along its own wire and its cards hang at their due date — a bud is planned, a blossom is in progress, a fruit is done; undated cards hang after the last month), strata (DISTILL raw material: depth 1 = sources with their full raw text in the NOTE, depth 2 = extracts copied WORD FOR WORD from that note, depth 3 = one-sentence claims, depth 4 = decisions and actions; an extract not found verbatim in its source is flagged as a paraphrase), tripwire (DECISIONS that warn when they stop holding: depth 1 = decisions, with \"Decided: YYYY-MM-DD\" and \"Not taken: …\" lines; their other children = the assumptions they rest on, each with \"Watch: <signal>\", \"Status: holding|cracked|broken|off\" and \"Checked: YYYY-MM-DD\" lines), outline, oneside, timeline, suivi (tracking). Omit for a plain mind map. The user can change it later; Cmd+Z undoes it." },
       columns:{ type:"array", description:"Optional kanban columns, left to right — the cards then live on a board too (the same tree, another view). Give each an `id` and end a card's line with \" @<id>\" to place it (\"- [ ] F01 · Instrument the funnel @todo\"); mark ONE column done:true (a card placed there is ticked). In format projet, an epic's card without a marker goes to the first column. 12 max.", items:{ type:"object", properties:{
         id:{ type:"string", description:"Short id used by the \" @<id>\" line marker, e.g. backlog, todo, doing, done (letters, digits, - or _)" },
         name:{ type:"string" }, done:{ type:"boolean" }, wip:{ type:"integer", description:"Optional work-in-progress limit 1–99" }
@@ -5397,7 +5472,7 @@ const TOOLS = [
       note:{ type:"string", description:"One line telling the user what this proposal does and why. Shown above the changes." },
       origin:{ type:"string", enum:["coach"], description:"Optional. \"coach\" when the Coach (/tabtree:coach) writes a card's brief after framing it with the user — TabTree counts those briefs. Leave it out otherwise." },
       changes:{ type:"array", description:"The proposed changes, applied in order", items:{ type:"object", properties:{
-        op:{ type:"string", enum:["add","rename","note","check","delete","move","pic","img","persona","tags","assign","priority","due","start","attr","comment","est","lever","link","star","columns","format","season","place","add_image","add_shape","add_text","resize","label","arrange"], description:"On a BOARD only: add_image, add_shape, add_text, resize, label, arrange — and move / delete with an element id as target (see the tool description). On a mind map or kanban: columns = set the kanban columns (give `columns`; no target) — on a map with no kanban yet this creates the board; format = set the map's living format (give `format`; no target) — \"projet\" turns it into a 🗂 project, \"\" back to a plain mind map; season = set the RUNNING sprint's goal (give `goal`, optionally `name` = the sprint's name; no target) — the goal the 🎯 chip and the 🏁 panel show, kept until the user closes the sprint; applied by itself when nobody typed one, otherwise sent for review; add = new children under `target`; rename = change its text; note = set its note; check = tick/untick the task; delete = remove it and its children; move = send the card to a kanban column (never to Done on a board that has a review column such as “🛂 To validate” — put the card there and a human moves it on; never to Won or Lost on a sales pipeline); pic = put an illustration on it; img = put a SCREENSHOT on it (give `file`, the path of the image on this machine — or `data`; `img: \"\"` removes it); persona = re-cast a work map canvas (a board whose name starts with “Work map —” / “Cartographie —”) or a Second Brain Blueprint (“Second brain —”) from an interview — no target; tags = set the card's colour labels; assign = who the task is for; priority = 1 (highest) to 6; due = the due day; attr = set a “Name: value” attribute on the node (an estimate, a budget…); comment = add a signed comment to the card's thread (give `text`); est = set the time ESTIMATE of the task (give `est`, e.g. \"2h\", \"45\" = 45 minutes, \"\" removes it); place = put a kanban card on the free board (give `x` and `y`, its top-left corner, whole numbers within ±50000) — a shape there named after a column, a day or a person is a ZONE and TabTree writes that field itself, so the move / assign / due the zone implies are added for you; start = the start day; lever = the card's Ai4X lever (give `lever`); link = put a link on the node (give `link`); star = put a ⭐ on the card for the user — a personal bookmark that shows on the card and in their ✅ My work, applied by itself (`value: false` removes it)" },
+        op:{ type:"string", enum:["add","rename","note","check","delete","move","pic","img","persona","tags","assign","priority","due","start","attr","comment","est","pct","lever","link","star","columns","format","season","place","add_image","add_shape","add_text","resize","label","arrange"], description:"On a BOARD only: add_image, add_shape, add_text, resize, label, arrange — and move / delete with an element id as target (see the tool description). On a mind map or kanban: columns = set the kanban columns (give `columns`; no target) — on a map with no kanban yet this creates the board; format = set the map's living format (give `format`; no target) — \"projet\" turns it into a 🗂 project, \"\" back to a plain mind map; season = set the RUNNING sprint's goal (give `goal`, optionally `name` = the sprint's name; no target) — the goal the 🎯 chip and the 🏁 panel show, kept until the user closes the sprint; applied by itself when nobody typed one, otherwise sent for review; add = new children under `target`; rename = change its text; note = set its note; check = tick/untick the task; delete = remove it and its children; move = send the card to a kanban column (never to Done on a board that has a review column such as “🛂 To validate” — put the card there and a human moves it on; never to Won or Lost on a sales pipeline); pic = put an illustration on it; img = put a SCREENSHOT on it (give `file`, the path of the image on this machine — or `data`; `img: \"\"` removes it); persona = re-cast a work map canvas (a board whose name starts with “Work map —” / “Cartographie —”) or a Second Brain Blueprint (“Second brain —”) from an interview — no target; tags = set the card's colour labels; assign = who the task is for; priority = 1 (highest) to 6; due = the due day; attr = set a “Name: value” attribute on the node (an estimate, a budget…); comment = add a signed comment to the card's thread (give `text`); est = set the time ESTIMATE of the task (give `est`, e.g. \"2h\", \"45\" = 45 minutes, \"\" removes it); pct = set the card's PROGRESS by hand, in percent (give `pct`, 0 to 100) — it wins over the sub-tasks' count on that card and counts in its parent card's progress, \"\" goes back to the sub-tasks; place = put a kanban card on the free board (give `x` and `y`, its top-left corner, whole numbers within ±50000) — a shape there named after a column, a day or a person is a ZONE and TabTree writes that field itself, so the move / assign / due the zone implies are added for you; start = the start day; lever = the card's Ai4X lever (give `lever`); link = put a link on the node (give `link`); star = put a ⭐ on the card for the user — a personal bookmark that shows on the card and in their ✅ My work, applied by itself (`value: false` removes it)" },
         target:{ type:"string", description:"Exact node text, or \"Ancestor > Node\" if ambiguous (not used by persona). On a board: an element id from read_map (sh:2, im:7, st:0) or the exact name of an image" },
         inside:{ type:"string", description:"add_image: the shape to put it in (sh:2). Without x and y it is laid out below what the shape holds, never overlapping" },
         row:{ type:"integer", description:"add_image with inside: optional grid row, from 0 — counted below what the shape already holds. Give row and col to every image of that shape, or to none" },
@@ -5440,7 +5515,8 @@ const TOOLS = [
         // Claude envoyait "true", que le contrôle d'un check refuse.
         value:{ type:["boolean","string"], description:"check: true to tick, false to untick. star: false to remove the star (true by default). attr: its value as text, e.g. \"2h\" (\"\" removes the attribute)" },
         est:{ type:"string", description:"est: the estimate as a duration — \"2h\", \"1h30\", \"45\" (minutes), \"2:15\" — or \"\" to remove it" },
-        format:{ type:"string", enum: [""].concat(FORMATS_MCP), description:"format: the map's living format — projet, okr, pv, org, radial, tree, trellis (a roadmap along time), outline, oneside, timeline, suivi — or \"\" for a plain mind map" }
+        pct:{ type:"string", description:"pct: the card's progress set by hand, \"0\" to \"100\" (percent) — or \"\" to go back to the sub-tasks' count" },
+        format:{ type:"string", enum: [""].concat(FORMATS_MCP), description:"format: the map's living format — projet, okr, pv, org, radial, tree, trellis (a roadmap along time), strata (sources → verbatim extracts → claims → decisions), tripwire (decisions and the assumptions they rest on), outline, oneside, timeline, suivi — or \"\" for a plain mind map" }
       }, required:["op"], additionalProperties:false } }
     }, required:["file","changes"], additionalProperties:false }
   },
@@ -5536,7 +5612,7 @@ const TOOLS = [
   }
   ,{
     name: "card_prompt",
-    description: "Reads ONE card of a TabTree kanban or mind map and returns the prompt TabTree's 🪄 builds for it — Role, Context (board, column, owner, dates, labels, the knowledge-base entries the card is about, relevant passages from the user's other maps in the same space), Task (the card, its spec, its acceptance criteria — and, when the reviewer sent the card back, their last request, first in the Context), Guardrails and Format (picked from the deliverable: spreadsheet, slides, email, code, research, document, plan). Use it when the user asks you to work on, do or prepare a card (\"work on the card X\"). Then do the work following that prompt, and send the result back with deliver_card. Read-only.",
+    description: "Reads ONE card of a TabTree kanban or mind map and returns the prompt TabTree's 🪄 builds for it — Role, Context (board, column, owner, dates, labels, the knowledge-base entries the card is about, relevant passages from the user's other maps in the same space), Task (the card, its spec, its acceptance criteria — and, when the reviewer sent the card back, their last request, first in the Context), Guardrails and Format (picked from the deliverable: spreadsheet, slides, email, code, research, document, plan). The pictures pasted in the card's note (screenshots, mock-ups, photos) come back too, as images after the text (four at most). Use it when the user asks you to work on, do or prepare a card (\"work on the card X\"). Then do the work following that prompt, and send the result back with deliver_card. Read-only.",
     inputSchema: { type:"object", properties:{
       file: { type:"string", description:"The map (a kanban or a mind map), as list_maps names it." },
       card: { type:"string", description:"The card: its exact text as read_map shows it (\"Parent > Card\" when two cards share it), or its id." },
@@ -5631,6 +5707,47 @@ for(const t of TOOLS){
   if(an){ t.title = an.title; t.annotations = Object.assign({}, an); }
 }
 
+// 🪄 Le prompt d'une carte (l'outil `card_prompt`). `withPics` : joindre les images de sa note (1.41.0) — l'outil oui ; le texte
+// d'une session que le guetteur ouvre (`ttWatchStart`) non : il ne porte que du texte, la session rappellera l'outil.
+async function cardPromptBuild(args, withPics){
+    const a = args || {};
+    if(a.kind != null && a.kind !== "" && !cardPromptKindById(a.kind)) throw new Error("`kind` must be one of " + CARD_PROMPT_KINDS.map(k=>k.id).join(", ") + " — or leave it out and TabTree reads the card.");
+    const { m, card } = await cpMapAndCard(a, false);
+    const ctx = cpContext(m, await loadLibrary(), card, { lang: a.lang, kind: a.kind });
+    // 🪁 La carte d'un agent de l'espace : le prompt parle avec SA voix, sous les garde-fous (§ 6.5, comme `cardPromptAgentOf` de l'app).
+    const here = agentsOfMap(await agentBookLoad(), m), ag = agentOfNode(here, card.node);
+    ctx.agent = ag ? { name: ag.name, role: ag.role, instructions: ag.instructions, owner: ag.ownerEmail } : null;
+    // 📌 Le pack de l'espace : ce qui convient au livrable de la carte (celui demandé, sinon celui qu'elle dit) et à son agent.
+    const packKind = a.kind && cardPromptKindById(a.kind) ? a.kind : cardPromptKind(card.node).id;
+    ctx.pack = packFor(packOfMap(await packBookLoad(), m), { kind: packKind, agent: agentOnCard(card.node.assign) || "claude" }).map(packPromptItem);
+    const plan = cardPromptPlan(card.node, ctx);
+    const k = cardPromptKindById(plan.kind);
+    const how = { attr:"set on the card", title:"read in its title", note:"read in its note", none:"nothing in the card says it", set:"as you asked" }[plan.from] || plan.from;
+    const kn = ctx.knowledge.length ? ctx.knowledge.length + " entr" + (ctx.knowledge.length > 1 ? "ies" : "y") + " from “" + ctx.knowMap + "”"
+      : ctx.knowGone ? "this board reads the knowledge base of “" + ctx.knowGone + "”, which this account cannot see"
+      : ctx.knowMap ? "none of the entries of “" + ctx.knowMap + "” concern this card" : "no “" + KNOW_NAME + "” map in this space";
+    const ro = m.team && m.role === "viewer";
+    // 🖼 1.41.0 — les images de la note : jointes en images (l'outil), ou annoncées seulement (le texte d'une session qu'on ouvre,
+    // qui rappellera card_prompt pour les voir). Le compte les lit par `media` ; le dossier local, celles gardées dans le document.
+    const pics = withPics ? await cpPictures(card.node, CLOUD ? (p)=>cloudCall("media", { path: p }) : null) : null;
+    const nPics = cpPicsOf(card.node).length;
+    const picsLine = pics ? cpPicsLine(pics) : nPics ? "🖼 The card's note has " + nPics + " picture" + (nPics > 1 ? "s" : "") + ": call card_prompt to see " + (nPics > 1 ? "them" : "it") + "." : "";
+    const text = "🪄 Prompt for the card “" + card.node.text + "” — map “" + m.name + "” (file: " + m.file + ", card: " + (card.node.id || card.path) + ")\n"
+      + (ag ? "Agent: " + agentLabel(ag) + " (agent:" + ag.slug + ") — work as this agent; its instructions are in the prompt, under the guardrails.\n" : "")
+      + "Deliverable: " + k.label.en + " (" + how + ") · Knowledge: " + kn
+      + (ctx.knowMissing.length ? " · not in the knowledge base: " + ctx.knowMissing.join(", ") : "")
+      + (ctx.passages.length ? " · " + ctx.passages.length + " passage(s) from other maps" : "")
+      + (ctx.pack.length ? " · Pack: " + ctx.pack.map(p=>p.title).join(", ") : "")
+      + (plan.stripped ? " · 🔒 " + plan.stripped + " line(s) that looked like a password, key or token were left out" : "") + "\n"
+      // 🎯 Lu sur la CARTE, jamais sur le `kind` demandé : un livrable choisi pour cet appel n'est pas écrit sur la carte.
+      + "Agent-ready: " + agentReadyText(agentReadyGaps(card.node, { from: cardPromptKind(card.node).from, knowledge: ctx.knowledge.length, agents: [...here.keys()] })) + "\n"
+      + (picsLine ? picsLine + "\n" : "")
+      + "----- PROMPT -----\n" + plan.text + "\n----- END OF PROMPT -----\n"
+      + "Now do this task, taking the prompt above as your instructions (its Guardrails say when to ask the user first). "
+      + (ro ? "This card is in a space where the user is a viewer: give the result in the conversation — it cannot be delivered onto the card."
+            : "When the deliverable is ready, call deliver_card with file “" + m.file + "”, card “" + (card.node.id || card.path) + "” and the deliverable as `result`: it lands on the card for the user's approval. Never say it is on the card before that.");
+    return pics && pics.images.length ? { text, images: pics.images.map(x=>({ data: x.data, mimeType: x.mimeType })) } : text;
+}
 const HANDLERS = {
   async list_maps(){
     const maps = await loadLibrary();
@@ -6186,38 +6303,7 @@ const HANDLERS = {
     if(!cols.length) throw new Error("“" + m.name + "” has no kanban columns: open it as a kanban in TabTree first.");
     return dispatchText(m, dispatchPick(m.doc, CLOUD ? await ttPendingOf(m) : [], agentsOfMap(await agentBookLoad(), m)));
   },
-  async card_prompt(args){
-    const a = args || {};
-    if(a.kind != null && a.kind !== "" && !cardPromptKindById(a.kind)) throw new Error("`kind` must be one of " + CARD_PROMPT_KINDS.map(k=>k.id).join(", ") + " — or leave it out and TabTree reads the card.");
-    const { m, card } = await cpMapAndCard(a, false);
-    const ctx = cpContext(m, await loadLibrary(), card, { lang: a.lang, kind: a.kind });
-    // 🪁 La carte d'un agent de l'espace : le prompt parle avec SA voix, sous les garde-fous (§ 6.5, comme `cardPromptAgentOf` de l'app).
-    const here = agentsOfMap(await agentBookLoad(), m), ag = agentOfNode(here, card.node);
-    ctx.agent = ag ? { name: ag.name, role: ag.role, instructions: ag.instructions, owner: ag.ownerEmail } : null;
-    // 📌 Le pack de l'espace : ce qui convient au livrable de la carte (celui demandé, sinon celui qu'elle dit) et à son agent.
-    const packKind = a.kind && cardPromptKindById(a.kind) ? a.kind : cardPromptKind(card.node).id;
-    ctx.pack = packFor(packOfMap(await packBookLoad(), m), { kind: packKind, agent: agentOnCard(card.node.assign) || "claude" }).map(packPromptItem);
-    const plan = cardPromptPlan(card.node, ctx);
-    const k = cardPromptKindById(plan.kind);
-    const how = { attr:"set on the card", title:"read in its title", note:"read in its note", none:"nothing in the card says it", set:"as you asked" }[plan.from] || plan.from;
-    const kn = ctx.knowledge.length ? ctx.knowledge.length + " entr" + (ctx.knowledge.length > 1 ? "ies" : "y") + " from “" + ctx.knowMap + "”"
-      : ctx.knowGone ? "this board reads the knowledge base of “" + ctx.knowGone + "”, which this account cannot see"
-      : ctx.knowMap ? "none of the entries of “" + ctx.knowMap + "” concern this card" : "no “" + KNOW_NAME + "” map in this space";
-    const ro = m.team && m.role === "viewer";
-    return "🪄 Prompt for the card “" + card.node.text + "” — map “" + m.name + "” (file: " + m.file + ", card: " + (card.node.id || card.path) + ")\n"
-      + (ag ? "Agent: " + agentLabel(ag) + " (agent:" + ag.slug + ") — work as this agent; its instructions are in the prompt, under the guardrails.\n" : "")
-      + "Deliverable: " + k.label.en + " (" + how + ") · Knowledge: " + kn
-      + (ctx.knowMissing.length ? " · not in the knowledge base: " + ctx.knowMissing.join(", ") : "")
-      + (ctx.passages.length ? " · " + ctx.passages.length + " passage(s) from other maps" : "")
-      + (ctx.pack.length ? " · Pack: " + ctx.pack.map(p=>p.title).join(", ") : "")
-      + (plan.stripped ? " · 🔒 " + plan.stripped + " line(s) that looked like a password, key or token were left out" : "") + "\n"
-      // 🎯 Lu sur la CARTE, jamais sur le `kind` demandé : un livrable choisi pour cet appel n'est pas écrit sur la carte.
-      + "Agent-ready: " + agentReadyText(agentReadyGaps(card.node, { from: cardPromptKind(card.node).from, knowledge: ctx.knowledge.length, agents: [...here.keys()] })) + "\n"
-      + "----- PROMPT -----\n" + plan.text + "\n----- END OF PROMPT -----\n"
-      + "Now do this task, taking the prompt above as your instructions (its Guardrails say when to ask the user first). "
-      + (ro ? "This card is in a space where the user is a viewer: give the result in the conversation — it cannot be delivered onto the card."
-            : "When the deliverable is ready, call deliver_card with file “" + m.file + "”, card “" + (card.node.id || card.path) + "” and the deliverable as `result`: it lands on the card for the user's approval. Never say it is on the card before that.");
-  },
+  async card_prompt(args){ return cardPromptBuild(args, true); },
   async runner(args){ return runnerTool(args || {}); },
   async agent_runs(args){
     const a = args || {};
@@ -6403,7 +6489,7 @@ function handle(msg, out = send){
       // déjà dérivé (1.0.0 ici, 1.1.0 dans le manifeste) sans que rien ne le
       // signale : un client affiche l'une, le registre publie l'autre. Un
       // autotest les compare désormais toutes les quatre.
-      serverInfo: { name: "tabtree", version: "1.40.0" }
+      serverInfo: { name: "tabtree", version: "1.41.0" }
     });
   } else if(method === "notifications/initialized" || (method||"").startsWith("notifications/")){
     // notification : pas de réponse
@@ -6417,8 +6503,16 @@ function handle(msg, out = send){
     if(!fn){ replyErr(id, -32602, "Outil inconnu : " + name, out); return; }
     // Les gestionnaires sont ASYNCHRONES depuis la source cloud (2026-09-08) : un `fn` qui
     // lève ou qui rejette rend le même message d'erreur — Claude n'a pas à distinguer les deux.
-    Promise.resolve().then(()=>fn((params && params.arguments) || {})).then(text=>{
-      reply(id, { content: [{ type:"text", text }] });
+    // 🖼 1.41.0 : un gestionnaire peut rendre { text, images } — les images de la note d'une carte (`card_prompt`), en blocs
+    // `image` de MCP après le texte. Tous les autres rendent une chaîne, comme avant.
+    Promise.resolve().then(()=>fn((params && params.arguments) || {})).then(res=>{
+      if(res && typeof res === "object" && !Array.isArray(res)){
+        const imgs = (Array.isArray(res.images) ? res.images : []).filter(x=>x && typeof x.data === "string" && typeof x.mimeType === "string")
+          .map(x=>({ type:"image", data: x.data, mimeType: x.mimeType }));
+        reply(id, { content: [{ type:"text", text: String(res.text == null ? "" : res.text) }].concat(imgs) });
+        return;
+      }
+      reply(id, { content: [{ type:"text", text: res }] });
     }, e=>{
       reply(id, { content: [{ type:"text", text: "Erreur : " + (e && e.message || e) }], isError: true });
     });
@@ -6954,7 +7048,7 @@ async function ttWatchStart(m, repo, card){
     { op: "attr", target: path, name: TT_WATCH_ATTR, value: stamp },
     { op: "comment", target: path, text: "🤖 Claude Code started on this card (" + stamp + " UTC): the TabTree watcher opened a session in “" + projLine(basename(repo), 60) + "”." } ]);
   await writeProposal(m, "Claude Code started", ops, { extra: { via: "plugin" } });
-  const prompt = ttWatchPrompt(await HANDLERS.card_prompt({ file: m.file, card: card.id }), m.file, card.id);
+  const prompt = ttWatchPrompt(await cardPromptBuild({ file: m.file, card: card.id }, false), m.file, card.id);
   const dir = join(ttHome(), "starts"); mkdirSync(dir, { recursive: true });
   const base = join(dir, (m.file + "-" + card.id).replace(/[^A-Za-z0-9_.-]/g, "_"));
   writeFileSync(base + ".md", prompt.text + "\n");
